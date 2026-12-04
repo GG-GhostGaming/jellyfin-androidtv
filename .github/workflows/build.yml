@@ -123,6 +123,10 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+              <queries>
+                  <package android:name="moe.shizuku.privileged.api" />
+              </queries>
+
               <uses-feature android:name="android.software.leanback" android:required="false" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -463,6 +467,8 @@ jobs:
           import java.io.InputStream;
           import java.util.Collections;
 
+          import rikka.shizuku.Shizuku;
+
           public class MainActivity extends Activity {
 
               static volatile MainActivity current;
@@ -478,6 +484,14 @@ jobs:
               private boolean jsMode = false;            // fallback: drive keys via __jfNav
               private boolean probing = false;
               private boolean jsPending = false;
+
+              // Shizuku delivers its binder asynchronously; re-run the update check when it
+              // arrives and when the user grants permission.
+              private final Shizuku.OnBinderReceivedListener shizukuBinder =
+                      () -> Updater.retry(getApplicationContext());
+              private final Shizuku.OnRequestPermissionResultListener shizukuPerm = (code, result) -> {
+                  if (result == PackageManager.PERMISSION_GRANTED) Updater.retry(getApplicationContext());
+              };
 
               private static FrameLayout.LayoutParams full() {
                   return new FrameLayout.LayoutParams(
@@ -573,6 +587,11 @@ jobs:
 
                   web.loadUrl(BuildConfig.SERVER_URL);
                   web.requestFocus();
+
+                  try {
+                      Shizuku.addRequestPermissionResultListener(shizukuPerm);
+                      Shizuku.addBinderReceivedListenerSticky(shizukuBinder);
+                  } catch (Throwable ignored) { }
               }
 
               @Override
@@ -749,6 +768,10 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  try {
+                      Shizuku.removeBinderReceivedListener(shizukuBinder);
+                      Shizuku.removeRequestPermissionResultListener(shizukuPerm);
+                  } catch (Throwable ignored) { }
                   if (current == this) current = null;
                   if (isFinishing()) PlaybackService.stop();
                   root.removeAllViews();
@@ -866,36 +889,61 @@ jobs:
                   }
                   if (url == null || url.isEmpty()) return;
 
-                  int state = shizukuState(ctx);
-                  if (state == 2) {
-                      toast(ctx, "Updating Jellyfin TV to v1.0." + remote + " via Shizuku...");
-                      if (installShizuku(ctx, url)) return;
-                      toast(ctx, "Shizuku install failed, using system installer");
+                  if (!shizukuInstalled(ctx)) {
+                      // No Shizuku on this device: only option is the system installer prompt
                       installSession(ctx, url);
-                  } else if (state == 1) {
-                      // Permission prompt was shown; retry on the next resume
-                      last = 0;
-                  } else {
-                      installSession(ctx, url);
+                      return;
+                  }
+
+                  // Shizuku is installed: never fall back to the system installer prompt.
+                  for (int i = 0; i < 50 && !binderAlive(); i++) Thread.sleep(100);
+                  if (!binderAlive()) {
+                      toast(ctx, "Update v1.0." + remote + " available - start Shizuku to install it");
+                      last = 0; // retry when the binder arrives
+                      return;
+                  }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      last = 0; // retry when permission is granted
+                      if (Shizuku.shouldShowRequestPermissionRationale()) {
+                          toast(ctx, "Jellyfin TV was denied in Shizuku - allow it in the Shizuku app to enable updates");
+                      } else {
+                          toast(ctx, "Allow Jellyfin TV in the Shizuku prompt to enable updates");
+                          new Handler(Looper.getMainLooper()).post(() -> {
+                              try { Shizuku.requestPermission(1001); } catch (Throwable ignored) { }
+                          });
+                      }
+                      return;
+                  }
+
+                  toast(ctx, "Updating Jellyfin TV to v1.0." + remote + "...");
+                  String err = installShizuku(ctx, url);
+                  if (err != null) toast(ctx, "Update failed: " + err);
+              }
+
+              static void retry(Context ctx) {
+                  last = 0;
+                  check(ctx);
+              }
+
+              private static boolean binderAlive() {
+                  try {
+                      return Shizuku.pingBinder();
+                  } catch (Throwable t) {
+                      return false;
                   }
               }
 
-              /** 0 = Shizuku unavailable, 1 = permission requested (waiting), 2 = ready. */
-              private static int shizukuState(Context ctx) {
+              private static boolean shizukuInstalled(Context ctx) {
                   try {
-                      if (!Shizuku.pingBinder()) return 0;
-                      if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) return 2;
-                      if (Shizuku.shouldShowRequestPermissionRationale()) return 0;
-                      Shizuku.requestPermission(1001);
-                      toast(ctx, "Allow Jellyfin TV in the Shizuku prompt to enable silent updates");
-                      return 1;
-                  } catch (Throwable t) {
-                      return 0;
+                      ctx.getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+                      return true;
+                  } catch (Exception e) {
+                      return binderAlive();
                   }
               }
 
               /** Downloads the APK, then pipes it into `pm install` running as the Shizuku shell user. */
-              private static boolean installShizuku(Context ctx, String url) {
+              private static String installShizuku(Context ctx, String url) {
                   try {
                       File f = new File(ctx.getCacheDir(), "update.apk");
                       HttpURLConnection c = open(url);
@@ -907,8 +955,9 @@ jobs:
                           c.disconnect();
                       }
 
-                      String cmd = "pm install -r -S " + f.length()
-                              + "; am start -n " + ctx.getPackageName() + "/.MainActivity";
+                      // pm replaces (and kills) this app; am start relaunches it afterwards.
+                      String cmd = "pm install -r -S " + f.length() + " 2>&1"
+                              + " && am start -n " + ctx.getPackageName() + "/.MainActivity >/dev/null 2>&1";
                       Method m = Shizuku.class.getDeclaredMethod(
                               "newProcess", String[].class, String[].class, String.class);
                       m.setAccessible(true);
@@ -928,9 +977,12 @@ jobs:
                           while ((n = in.read(buf)) > 0) res.write(buf, 0, n);
                       }
                       p.waitFor();
-                      return res.toString("UTF-8").contains("Success");
+                      String out = res.toString("UTF-8").trim();
+                      if (out.contains("Success")) return null;
+                      return out.isEmpty() ? "pm exited " + p.exitValue() : out;
                   } catch (Throwable t) {
-                      return false;
+                      Throwable r = t.getCause() != null ? t.getCause() : t;
+                      return r.getClass().getSimpleName() + ": " + r.getMessage();
                   }
               }
 
