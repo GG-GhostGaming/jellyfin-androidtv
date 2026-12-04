@@ -191,6 +191,7 @@ jobs:
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
               <application
+                  android:name=".App"
                   android:label="Jellyfin TV"
                   android:icon="@drawable/ic_launcher"
                   android:banner="@drawable/banner"
@@ -541,6 +542,38 @@ jobs:
           })();
           EOF
 
+          cat > $J/App.java <<'EOF'
+          package online.ghostnode.jellyfintv;
+
+          import android.app.Application;
+
+          import java.io.PrintWriter;
+          import java.io.StringWriter;
+
+          /** Records any crash (with stack trace) so the next launch can show it and start in safe mode. */
+          public class App extends Application {
+
+              static final String PREFS = "crash";
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, ex) -> {
+                      try {
+                          StringWriter sw = new StringWriter();
+                          ex.printStackTrace(new PrintWriter(sw));
+                          getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                  .putString("trace", "v" + BuildConfig.VERSION_NAME + " [" + t.getName() + "] " + sw)
+                                  .putLong("time", System.currentTimeMillis())
+                                  .commit();
+                      } catch (Throwable ignored) { }
+                      if (prev != null) prev.uncaughtException(t, ex);
+                  });
+              }
+          }
+          EOF
+
           cat > $J/MainActivity.java <<'EOF'
           package online.ghostnode.jellyfintv;
 
@@ -648,6 +681,17 @@ jobs:
               };
               private boolean pageTapped = false;
 
+              // Set when the app crashed in the last 10 minutes: skip the newer features
+              // (background job, page tap, key re-injection) and show the crash in the overlay.
+              private boolean safeMode = false;
+              private String crash = null;
+
+              private static void safe(Runnable r) {
+                  try {
+                      r.run();
+                  } catch (Throwable ignored) { }
+              }
+
               private static FrameLayout.LayoutParams full() {
                   return new FrameLayout.LayoutParams(
                           FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
@@ -658,8 +702,16 @@ jobs:
                   super.onCreate(saved);
                   current = this;
                   bridgeJs = readAsset("bridge.js");
-                  Updater.clearDecline(this);
-                  UpdateJob.schedule(this);
+
+                  try {
+                      android.content.SharedPreferences cp = getSharedPreferences(App.PREFS, MODE_PRIVATE);
+                      crash = cp.getString("trace", null);
+                      long when = cp.getLong("time", 0);
+                      safeMode = crash != null && System.currentTimeMillis() - when < 10L * 60L * 1000L;
+                  } catch (Throwable ignored) { }
+
+                  safe(() -> Updater.clearDecline(this));
+                  if (!safeMode) safe(() -> UpdateJob.schedule(this));
 
                   Toast.makeText(this, "Jellyfin TV v" + BuildConfig.VERSION_NAME, Toast.LENGTH_LONG).show();
 
@@ -673,7 +725,7 @@ jobs:
                   dbg.setBackgroundColor(0xB0000000);
                   dbg.setPadding(12, 6, 12, 6);
                   dbg.setFocusable(false);
-                  dbg.setMaxWidth(900);
+                  dbg.setMaxWidth(1400);
                   root.addView(dbg, new FrameLayout.LayoutParams(
                           FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                           Gravity.TOP | Gravity.END));
@@ -720,7 +772,7 @@ jobs:
                       public void onPageFinished(WebView v, String url) {
                           v.evaluateJavascript(bridgeJs, null);
                           v.requestFocus();
-                          ui.postDelayed(() -> focusPage(), 500);
+                          if (!safeMode) ui.postDelayed(() -> safe(() -> focusPage()), 500);
                       }
 
                       @Override
@@ -769,7 +821,7 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   if (web != null && customView == null) web.requestFocus();
-                  Updater.checkAsync(this);
+                  safe(() -> Updater.checkAsync(this));
               }
 
               private void hideCustom() {
@@ -827,9 +879,13 @@ jobs:
                       updateDbg();
                   }
                   if (nav != null && customView == null) {
+                      if (!jsMode && safeMode) {
+                          if (!web.hasFocus()) web.requestFocus();
+                          return super.dispatchKeyEvent(e) || true;
+                      }
                       if (!jsMode) {
                           if (!web.hasFocus()) web.requestFocus();
-                          if (!pageKeys && !pageTapped) focusPage();
+                          if (!pageKeys && !pageTapped) safe(() -> focusPage());
                           // Re-send as a plain keyboard arrow/Enter key (what the Xbox app emulates)
                           int code = e.getKeyCode();
                           if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_BUTTON_A) {
@@ -920,7 +976,9 @@ jobs:
 
               private void updateDbg() {
                   if (dbg == null) return;
-                  dbg.setText("v" + BuildConfig.VERSION_NAME + "  mode=" + (jsMode ? "compat" : "native")
+                  dbg.setText((crash != null ? (safeMode ? "SAFE MODE - last crash:\n" : "last crash:\n")
+                          + crash.substring(0, Math.min(crash.length(), 1200)) + "\n\n" : "")
+                          + "v" + BuildConfig.VERSION_NAME + "  mode=" + (jsMode ? "compat" : "native")
                           + "  pageKeys=" + pageKeys
                           + "\nkey: " + dbgKey
                           + "\npage: " + dbgPage
