@@ -37,20 +37,64 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      # Keeps the same debug signing key between runs so new builds can be
-      # installed over old ones without uninstalling first.
-      - name: Restore debug keystore
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: jellyfin-tv-debug-keystore-v1
-
       - name: Generate project
         run: |
           set -e
           P=jellyfin-tv
           J=$P/app/src/main/java/online/ghostnode/jellyfintv
           mkdir -p $J $P/app/src/main/assets $P/app/src/main/res/drawable
+
+          # Fixed signing key, so every build is signed identically and installs
+          # over the previous one. Never change this or updates will be rejected.
+          base64 -d > $P/app/signing.jks <<'EOF'
+          MIIKPAIBAzCCCeYGCSqGSIb3DQEHAaCCCdcEggnTMIIJzzCCBbYGCSqGSIb3DQEHAaCCBacEggWj
+          MIIFnzCCBZsGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFD6ozZPAr8OhaaXz8CNpx8JF/P6fAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQhXMFEBvtzo9T/wrzGHmAkQSCBNB43OgUeZRpcBIs22OkfY0PEfB3FDH+xe5vB3qcWnJvxPmO
+          NUq5sOc54bLbNd14nEhLF1AYWzHJqYdeocoU+PZPZD9EvFvhEdMZcNacZmG/WIAHisnWK1bIzVmS
+          2eVqF3D2mllp/NeYrxBo7oczpF5B1bDSnFyrek60yAq6BvbotqjX8giK96PcdqchUNHnTiu3uOd6
+          37WwpWfeRL6vSeRu1ljxn5/CshWj3d6mvzC/mleH/Jax09k3BywV6BL27qpNO1KJk33vejo1m7Uw
+          ga5SUiTaj0avqeb3fy0uhZj2VA+omVvw0ozkv7Y7s6NWAylmqM/tzAfLTbOHHdPaJpc6akPnErv9
+          cY5U+VLvaKr9S+SGE94ADbnUS22kfNn9UZ3Aoa5wRGqhQz+wiF8KuKPgTVb1+IAviEXim8Z8gR0A
+          LHTK0I56CFPCqeHjtqJfJhd7oOhpPwSEEY6dJMoyjgsKHspqFFqyCX0uTWTz6GRH9BNPVEQSpAJ+
+          y6pKH+sLFDCSm57YlF4Eb5wOlrz0fCOn2STfAHOZUUNMI8vGTyIpNMTzmoluPnHtAzP0Mpg6NMEV
+          sTdEUPaqBR/S0v9nBhl4IM6if6eiDMzBmh0IwBZDwQ0ly9SGsZBC7Qd8BScScl40u+aQOzihbonZ
+          6hef1pD68uGlK/6D+dNbC2+izliwRldLP2H88q9CY0JLQpeD+KhbB+zyRLNGww1YdGdWthkaIDXC
+          e/xICdorKOF1RsqlGvaMiz7AkPntkxpghT6FH61ynK7sClAcOMBqhhARzpr81OQRDFdFv6AUhZ2v
+          GK70xDhhUvxvvtQH7tYY7Z6LanlCzhxQSC54i3h9kJxueClMRzLre4eZW/5nsUlcT+oG4RGiTMKF
+          DZzeKoqysk+vrDr6g/YRg60MdbUlb/b9IzNM4eEbsILVn8JhwthNH/Fj9RiLpojmtt3RoXMcvQpK
+          UgTVmFcxAH9ONotM2BInak7gtKhEzriui4i8+4WOpyNEneD8xGVcXIqgIea9oGqwH8dl0S68Kujm
+          kY6i6potDHeJ8H9pG2jxDothft55MjfQSB2yEh5F6ghifUp+tTgouSSBgvKS1w0wTuG39J5nAv7W
+          yXGaqKdpfRwXbb+v6nO3F2V6AIOlzsGEY3jMBq3fXkc4ubDzK8QzlfOnrux8Yl1xJjr+gYFAxq1Q
+          61A+waZ3TFGCEsAW+wzGzEC0onWb2c8CDmusvT3Vz6FZTpZO8apd+yWlPBxc0gz+C8WOTzZP5nSo
+          H0LOMtieNKRsnQedg2RwaY3xEBfx/Wiy59fnsSGTv/zpZSxkU9q9XOBSN+fGoQ7l4220ZBTnCSDO
+          og22tAKMxwPVz0S5ZQidOmWFVxx/hxfADDkfWTGOYHDh+mQmWdKPzYP1tpZ2MRbeHH4N9uUYcXT0
+          fPPZLSafMxIGfYpsxyiP9NRzZBuRepFuA+Kdc2hCHCd5kXVwODid5gLdfjLB84hEnVsaYc2Ikkvw
+          xr6oDU8FZJZVuWbtWZNqipbvXg2o88Nb/O9pZJKiM8WefVY8tS37PE/9cdohSMBYNiPdgE4jwSWN
+          gI6AVmLQ18lKiyJwQBDKl7CzQ7acSg5+czx+cawKm+5wsqNqCCFdBYUl15yA4Za0uxTPlPPjUoT5
+          vjFIMCMGCSqGSIb3DQEJFDEWHhQAagBlAGwAbAB5AGYAaQBuAHQAdjAhBgkqhkiG9w0BCRUxFAQS
+          VGltZSAxNzk2MzY0OTU5NjMxMIIEEQYJKoZIhvcNAQcGoIIEAjCCA/4CAQAwggP3BgkqhkiG9w0B
+          BwEwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFCRrpQD9mHT9uzomDAFT4CcWBvtfAgIn
+          EAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQeGpw7Uq/xFG+uNc9Ob2PL4CCA4BHrJtD
+          qY3ObaLlq7F6pGTMZv0AXR/5908/AnIchNHHQI9Hzsx9lOV3xmGzvrzdZgV5qrrXbwfbBJB9pNmr
+          TlEhW6hjKtXyoyrpVfvsFZwG9KOqIdqI/rJaNRTNdNiLy/O9QbSSheALczi2jW5HZ2aV+m3dBEgV
+          VwqU5dVvgX0eU00JA37UWR7wDs1kQsTFiP/wh8GBwJFBfYFMcgvwINlCZS4NoRghnOfNWRcflBv7
+          5GqQ0cW/nngCiMDvQ1fjkQWncF9RDSXDTN/V0kJ8Y2IQrBBOhSAbcQawd/zGqpg1NE/AXNAVf6RR
+          44r3Ec96m3f+Vky+p4z5r6UjzRz4qv0j4++OpBZHp5ATzBWk3Ov90YelWVQljTlYImmmw6H2W70n
+          rF3jpFb9O17dQSJ1OocfRBJpGhUixptb51m+0Wo8nonhn4xbEnFhZda9dfItxciiafbPb3bKwGQM
+          oxxWhSXqcIGYAMjOMIOeEEBray9R9juKE3ezt6Tndfze3rEE9ShoHBfOgapBJi3T5WDUYTfStHH9
+          DnNNPhRz/sbLqg55nPF6ENbmPRciLweefNo3BMj8Dpxp4KfwPfKaXQ5oJL9xfAmEEHTO+O4zjPXi
+          +xzVnVP6J/4sfF9PaV6xGdKXf0mEQXyc1Rx6rtEg0JGjM29eYUUuaUtuXKfH2xaBu477zM/NQCWj
+          S7yUXOW65aodPqb5ma3BIoF6WsfYLrLEN08eM5nlBofLbbtNC5VpjNW+kLzGvPQNOSUzmyK7zony
+          GCyeR5//VJ/6y9asiOTfDDnIfo5FSBFGvGs6eRW5b9SHYAA1HV/KFP7Q/B7C4gdHwgkSuBMTpcyI
+          kDfwaxyUjlHHhBzsKCQzmRCnfwaPCnYJ30rq14+XYDigevjSA65ZqbOsWlCSLgKcni3b9PsiGI2O
+          q3aHkaUiOJj0+fdnRjanfE0kVDsxWrtqHG2VqmxCJUvIyDDBSh3s+tsbRzqS6m7WNSfUHuzUW063
+          Sz+Wtsf7CMe/ligVUsLvP/Gj66DAIMLMhXjpM6J6Hlu7sT503AVUII7BKIvvchNutkA1P+Bab5Tt
+          h9PvTVr86/+bPvjK/kS3ZlglQ4HG142xyjXhMV2WF4TBwC9gaqvwKszqBHI7UKQEa9Ytu3yB2zO5
+          zvTLySv+G1W/C6G8j0eBq/HrHFlu5n+b0aF69Ycuikz/IYUiizBNMDEwDQYJYIZIAWUDBAIBBQAE
+          IFC7UkYzAvw47zx8pSXZGv3ZvI0tWyVODgBlXcTZsHSPBBRzTmwrJZXx2ZO5r9rGDAP8xxTZ4gIC
+          JxA=
+          EOF
 
           cat > $P/settings.gradle <<'EOF'
           pluginManagement {
@@ -92,6 +136,20 @@ jobs:
                   versionCode vc
                   versionName "1.0.${vc}".toString()
                   buildConfigField 'String', 'SERVER_URL', "\"${System.getenv('JELLYFIN_URL') ?: 'https://tv.ghostnode.online'}\""
+              }
+
+              signingConfigs {
+                  fixed {
+                      storeFile file('signing.jks')
+                      storePassword 'jellyfintv'
+                      keyAlias 'jellyfintv'
+                      keyPassword 'jellyfintv'
+                  }
+              }
+
+              buildTypes {
+                  debug { signingConfig signingConfigs.fixed }
+                  release { signingConfig signingConfigs.fixed }
               }
 
               buildFeatures {
