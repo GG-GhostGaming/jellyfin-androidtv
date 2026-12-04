@@ -245,8 +245,19 @@ jobs:
               return out;
             }
 
+            var lastCount = 0;
+
+            function desc(a) {
+              if (!a) return 'none';
+              if (a === document.body) return 'body';
+              var c = a.className && typeof a.className === 'string' ? '.' + a.className.trim().split(/\s+/)[0] : '';
+              return a.tagName.toLowerCase() + (a.id ? '#' + a.id : '') + c;
+            }
+            window.__jfDesc = desc;
+
             function move(code) {
               var list = candidates();
+              lastCount = list.length;
               if (!list.length) return false;
               var cur = document.activeElement, rc = null;
               for (var i = 0; i < list.length; i++) if (list[i][0] === cur) { rc = list[i][1]; break; }
@@ -304,7 +315,10 @@ jobs:
               }
             }, true);
 
+            var synth = false;
+
             window.addEventListener('keydown', function (e) {
+              if (synth) return; // __jfNav handles its own events synchronously
               var code = e.keyCode;
               if (code !== 13 && (code < 37 || code > 40)) return;
               var a = document.activeElement;
@@ -333,15 +347,38 @@ jobs:
               }, 0);
             }, false);
 
-            // Compatibility mode: Android calls this when native keys do not reach the page
+            // Compatibility mode: Android calls this when native keys do not reach the page.
+            // Returns a JSON summary that the debug overlay shows.
             window.__jfNav = function (dir) {
               var m = { left: [37, 'ArrowLeft'], up: [38, 'ArrowUp'], right: [39, 'ArrowRight'],
                         down: [40, 'ArrowDown'], enter: [13, 'Enter'] }[dir];
-              if (!m) return;
-              var t = document.activeElement || document.body;
-              t.dispatchEvent(new KeyboardEvent('keydown', {
-                key: m[1], code: m[1], keyCode: m[0], which: m[0], bubbles: true, cancelable: true
-              }));
+              if (!m) return 'bad dir';
+              var code = m[0], a = document.activeElement;
+              if (code === 13 && isTyping(a)) { showKb(); return 'keyboard'; }
+              if ((code === 37 || code === 39) && isTyping(a)) {
+                try {
+                  var p = Math.max(0, a.selectionStart + (code === 39 ? 1 : -1));
+                  a.setSelectionRange(p, p);
+                } catch (x) {}
+                return 'caret';
+              }
+              var ev = new KeyboardEvent('keydown', {
+                key: m[1], code: m[1], keyCode: code, which: code, bubbles: true, cancelable: true
+              });
+              var ok;
+              synth = true;
+              try { ok = (a || document.body).dispatchEvent(ev); } finally { synth = false; }
+              var r = { from: desc(a), prevented: !ok };
+              if (ok && document.activeElement === a && !videoActive()) {
+                if (code === 13) {
+                  if (a && a !== document.body) { a.click(); r.clicked = true; }
+                } else {
+                  r.moved = move(code);
+                  r.cands = lastCount;
+                }
+              }
+              r.to = desc(document.activeElement);
+              return JSON.stringify(r);
             };
 
             // Capture the action handlers Jellyfin registers on navigator.mediaSession
@@ -455,7 +492,9 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.view.Gravity;
           import android.widget.FrameLayout;
+          import android.widget.TextView;
           import android.widget.Toast;
 
           import androidx.webkit.WebViewCompat;
@@ -485,6 +524,35 @@ jobs:
               private boolean probing = false;
               private boolean jsPending = false;
 
+              // On-screen diagnostics (top-right corner)
+              private TextView dbg;
+              private String dbgKey = "-", dbgPage = "?", dbgNav = "";
+              private int keyCount = 0;
+              private long pingSent = 0;
+              private static final String PROBE =
+                      "(function(){try{return JSON.stringify({bridge:!!window.__jfBridge,nav:typeof window.__jfNav,"
+                      + "xbox:document.documentElement.classList.contains('is-xbox'),"
+                      + "focus:window.__jfDesc?window.__jfDesc(document.activeElement):'?',"
+                      + "url:location.pathname+location.hash})}catch(e){return 'ERR '+e}})()";
+              private final Runnable heartbeat = new Runnable() {
+                  @Override
+                  public void run() {
+                      long now = System.currentTimeMillis();
+                      if (pingSent != 0) {
+                          if (now - pingSent > 2000) dbgPage = "PAGE NOT RESPONDING " + (now - pingSent) + "ms";
+                      } else {
+                          pingSent = now;
+                          web.evaluateJavascript(PROBE, v -> {
+                              dbgPage = (System.currentTimeMillis() - pingSent) + "ms " + v;
+                              pingSent = 0;
+                              updateDbg();
+                          });
+                      }
+                      updateDbg();
+                      ui.postDelayed(this, 2000);
+                  }
+              };
+
               // Shizuku delivers its binder asynchronously; re-run the update check when it
               // arrives and when the user grants permission.
               private final Shizuku.OnBinderReceivedListener shizukuBinder =
@@ -510,6 +578,16 @@ jobs:
                   root.setBackgroundColor(Color.BLACK);
                   web = new WebView(this);
                   root.addView(web, full());
+                  dbg = new TextView(this);
+                  dbg.setTextSize(11);
+                  dbg.setTextColor(0xFFFFFF00);
+                  dbg.setBackgroundColor(0xB0000000);
+                  dbg.setPadding(12, 6, 12, 6);
+                  dbg.setFocusable(false);
+                  dbg.setMaxWidth(900);
+                  root.addView(dbg, new FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP | Gravity.END));
                   setContentView(root);
 
                   if (Build.VERSION.SDK_INT >= 33
@@ -588,6 +666,8 @@ jobs:
                   web.loadUrl(BuildConfig.SERVER_URL);
                   web.requestFocus();
 
+                  ui.postDelayed(heartbeat, 2000);
+
                   try {
                       Shizuku.addRequestPermissionResultListener(shizukuPerm);
                       Shizuku.addBinderReceivedListenerSticky(shizukuBinder);
@@ -647,6 +727,14 @@ jobs:
                           break;
                       default: break;
                   }
+                  if (nav != null && e.getAction() == KeyEvent.ACTION_DOWN) {
+                      keyCount++;
+                      InputDevice dev = e.getDevice();
+                      dbgKey = KeyEvent.keyCodeToString(e.getKeyCode()) + " #" + keyCount
+                              + " [" + (dev != null ? dev.getName() : "?") + "]"
+                              + " webFocus=" + web.hasFocus();
+                      updateDbg();
+                  }
                   if (nav != null && customView == null) {
                       if (!jsMode) {
                           if (!web.hasFocus()) web.requestFocus();
@@ -695,8 +783,24 @@ jobs:
               private void jsNav(String dir) {
                   if (jsPending) return; // drop key repeats while the page is busy
                   jsPending = true;
-                  web.evaluateJavascript("window.__jfNav&&window.__jfNav('" + dir + "')",
-                          v -> jsPending = false);
+                  ui.postDelayed(() -> jsPending = false, 400);
+                  web.evaluateJavascript(
+                          "(function(){try{return window.__jfNav?window.__jfNav('" + dir
+                                  + "'):'__jfNav missing'}catch(e){return 'ERR '+e}})()",
+                          v -> {
+                              jsPending = false;
+                              dbgNav = "nav " + dir + ": " + v;
+                              updateDbg();
+                          });
+              }
+
+              private void updateDbg() {
+                  if (dbg == null) return;
+                  dbg.setText("v" + BuildConfig.VERSION_NAME + "  mode=" + (jsMode ? "compat" : "native")
+                          + "  pageKeys=" + pageKeys
+                          + "\nkey: " + dbgKey
+                          + "\npage: " + dbgPage
+                          + (dbgNav.isEmpty() ? "" : "\n" + dbgNav));
               }
 
               /** Run a playback command inside the Jellyfin web page. */
@@ -768,6 +872,7 @@ jobs:
 
               @Override
               protected void onDestroy() {
+                  ui.removeCallbacks(heartbeat);
                   try {
                       Shizuku.removeBinderReceivedListener(shizukuBinder);
                       Shizuku.removeRequestPermissionResultListener(shizukuPerm);
