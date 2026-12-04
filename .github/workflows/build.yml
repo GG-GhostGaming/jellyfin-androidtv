@@ -205,53 +205,71 @@ jobs:
               }
             } catch (e) {}
 
-            // ---- D-pad navigation ----------------------------------------------------
-            // Android intercepts remote/gamepad keys natively and calls window.__jfNav.
-            // Jellyfin gets a synthetic keydown first; if it does not consume it, we move
-            // focus ourselves.
-            var FOCUSABLE = 'a[href],button,input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex="-1"]),[role=button]';
+            // Xbox flag: the server-side customizations key off UA "Xbox" and the is-xbox class
+            function tagXbox() {
+              try {
+                document.documentElement.classList.add('is-xbox');
+                if (document.body && !document.body.classList.contains('is-xbox')) document.body.classList.add('is-xbox');
+              } catch (e) {}
+            }
+            tagXbox();
+            document.addEventListener('DOMContentLoaded', tagXbox);
 
-            function usable(e) {
-              if (e.disabled) return false;
-              var r = e.getBoundingClientRect();
-              if (r.width < 2 || r.height < 2) return false;
-              if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
-              var cs = getComputedStyle(e);
-              if (cs.visibility === 'hidden' || cs.display === 'none') return false;
-              var t = document.elementFromPoint(
-                Math.min(Math.max(r.left + r.width / 2, 0), window.innerWidth - 1),
-                Math.min(Math.max(r.top + r.height / 2, 0), window.innerHeight - 1));
-              return !!t && (t === e || e.contains(t) || t.contains(e));
+            // ---- D-pad navigation ----------------------------------------------------
+            // Keys normally arrive natively from the WebView. Jellyfin handles them first;
+            // only if it did nothing (no preventDefault, focus unchanged) do we move focus.
+            // If native keys never reach the page, Android switches to calling __jfNav.
+            var FOCUSABLE = 'button,a[href],input:not([type=hidden]),select,textarea,[tabindex]:not([tabindex="-1"]),[role=button]';
+
+            function scope() {
+              var d = document.querySelectorAll('.dialogContainer .dialog, .dialogContainer [role=dialog]');
+              return d.length ? d[d.length - 1] : document;
+            }
+
+            function candidates() {
+              var vw = window.innerWidth, vh = window.innerHeight, out = [];
+              var all = scope().querySelectorAll(FOCUSABLE);
+              for (var i = 0; i < all.length; i++) {
+                var e = all[i];
+                if (e.disabled) continue;
+                var r = e.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) continue;
+                if (r.bottom < -vh || r.top > vh * 2 || r.right < -vw || r.left > vw * 2) continue;
+                if (e.offsetParent === null && getComputedStyle(e).position !== 'fixed') continue;
+                out.push([e, r]);
+              }
+              return out;
             }
 
             function move(code) {
-              var list = [].filter.call(document.querySelectorAll(FOCUSABLE), usable);
+              var list = candidates();
               if (!list.length) return false;
-              var cur = document.activeElement;
-              if (!cur || cur === document.body || list.indexOf(cur) < 0) {
-                list.sort(function (a, b) {
-                  var ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-                  return (ra.top - rb.top) || (ra.left - rb.left);
+              var cur = document.activeElement, rc = null;
+              for (var i = 0; i < list.length; i++) if (list[i][0] === cur) { rc = list[i][1]; break; }
+              if (!rc) {
+                var first = null;
+                list.forEach(function (x) {
+                  var r = x[1];
+                  if (r.top >= 0 && r.left >= 0 && r.top < window.innerHeight && r.left < window.innerWidth &&
+                      (!first || r.top < first[1].top - 4 || (Math.abs(r.top - first[1].top) <= 4 && r.left < first[1].left))) first = x;
                 });
-                list[0].focus();
+                if (!first) first = list[0];
+                first[0].focus();
                 return true;
               }
-              var rc = cur.getBoundingClientRect();
               var cx = rc.left + rc.width / 2, cy = rc.top + rc.height / 2;
               var best = null, bestScore = Infinity;
-              list.forEach(function (e) {
-                if (e === cur) return;
-                var r = e.getBoundingClientRect();
-                var dx = r.left + r.width / 2 - cx, dy = r.top + r.height / 2 - cy;
-                var main, off;
-                if (code === 39) { main = dx; off = Math.abs(dy); }
-                else if (code === 37) { main = -dx; off = Math.abs(dy); }
-                else if (code === 40) { main = dy; off = Math.abs(dx); }
-                else { main = -dy; off = Math.abs(dx); }
-                if (main <= 2) return;
-                var score = main + off * 2;
+              for (var j = 0; j < list.length; j++) {
+                var e = list[j][0], r = list[j][1];
+                if (e === cur || e.contains(cur) || cur.contains(e)) continue;
+                var dx = r.left + r.width / 2 - cx, dy = r.top + r.height / 2 - cy, main, off;
+                if (code === 39) { main = r.left - rc.right; off = Math.abs(dy); if (dx <= 0) continue; }
+                else if (code === 37) { main = rc.left - r.right; off = Math.abs(dy); if (dx >= 0) continue; }
+                else if (code === 40) { main = r.top - rc.bottom; off = Math.abs(dx); if (dy <= 0) continue; }
+                else { main = rc.top - r.bottom; off = Math.abs(dx); if (dy >= 0) continue; }
+                var score = Math.max(main, 0) + off * 3;
                 if (score < bestScore) { bestScore = score; best = e; }
-              });
+              }
               if (!best) return false;
               best.focus();
               try { best.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
@@ -264,59 +282,62 @@ jobs:
               return a.tagName === 'INPUT' && /^(text|password|email|search|url|number|tel|)$/i.test(a.type || '');
             }
 
+            function videoActive() {
+              var v = window.__jfEl;
+              return !!(v && v.tagName === 'VIDEO' && v.currentSrc && !v.ended && document.contains(v));
+            }
+
             function showKb() {
               try { window.AndroidBridge.showKeyboard(); } catch (x) {}
             }
 
-            // Handles keys that reach the page natively (physical keyboards, synthetic events)
+            // Tell Android that native key events reach the page
+            var reported = false;
             window.addEventListener('keydown', function (e) {
-              if (e.defaultPrevented) return;
-              var code = e.keyCode;
-              var a = document.activeElement;
-              if (code >= 37 && code <= 40) {
-                if (isTyping(a) && (code === 37 || code === 39)) return;
-                if (move(code)) e.preventDefault();
-              } else if (code === 13) {
-                if (isTyping(a)) { showKb(); return; }
-                if (a && a !== document.body) {
-                  var t = a.tagName;
-                  if (t !== 'BUTTON' && t !== 'A' && t !== 'SELECT' && t !== 'INPUT') {
-                    a.click();
-                    e.preventDefault();
-                  }
-                }
+              if (!reported && e.isTrusted && (e.keyCode === 13 || (e.keyCode >= 37 && e.keyCode <= 40))) {
+                reported = true;
+                try { window.AndroidBridge.keySeen(); } catch (x) {}
               }
+            }, true);
+
+            window.addEventListener('keydown', function (e) {
+              var code = e.keyCode;
+              if (code !== 13 && (code < 37 || code > 40)) return;
+              var a = document.activeElement;
+              if (code === 13 && isTyping(a)) { showKb(); return; }
+              if ((code === 37 || code === 39) && isTyping(a)) {
+                if (!e.isTrusted) {
+                  try {
+                    var p = Math.max(0, a.selectionStart + (code === 39 ? 1 : -1));
+                    a.setSelectionRange(p, p);
+                  } catch (x) {}
+                }
+                return;
+              }
+              var before = a, trusted = e.isTrusted;
+              setTimeout(function () {
+                if (e.defaultPrevented || document.activeElement !== before) return;
+                if (videoActive()) return;
+                if (code === 13) {
+                  if (!before || before === document.body) return;
+                  var t = before.tagName;
+                  var nativeClick = t === 'BUTTON' || t === 'A' || t === 'SELECT' || t === 'INPUT';
+                  if (!trusted || !nativeClick) before.click();
+                } else {
+                  move(code);
+                }
+              }, 0);
             }, false);
 
-            function fire(code, key) {
-              var t = document.activeElement || document.body;
-              var ev = new KeyboardEvent('keydown', {
-                key: key, code: key, keyCode: code, which: code, bubbles: true, cancelable: true
-              });
-              return t.dispatchEvent(ev); // false when something called preventDefault
-            }
-
+            // Compatibility mode: Android calls this when native keys do not reach the page
             window.__jfNav = function (dir) {
-              var map = { left: [37, 'ArrowLeft'], up: [38, 'ArrowUp'], right: [39, 'ArrowRight'],
-                          down: [40, 'ArrowDown'], enter: [13, 'Enter'] };
-              var m = map[dir];
+              var m = { left: [37, 'ArrowLeft'], up: [38, 'ArrowUp'], right: [39, 'ArrowRight'],
+                        down: [40, 'ArrowDown'], enter: [13, 'Enter'] }[dir];
               if (!m) return;
-              var v = el();
-              var playingVideo = !!(v && v.tagName === 'VIDEO' && v.currentSrc && !v.ended);
-              var a = document.activeElement;
-              if (m[0] === 13 && isTyping(a)) { showKb(); return; }
-              var unhandled = fire(m[0], m[1]);
-              if (!unhandled || playingVideo) return;
-              if (m[0] === 13) {
-                if (a && a !== document.body) a.click();
-              } else if (isTyping(a) && (m[0] === 37 || m[0] === 39)) {
-                try {
-                  var p = Math.max(0, a.selectionStart + (m[0] === 39 ? 1 : -1));
-                  a.setSelectionRange(p, p);
-                } catch (e) {}
-              } else {
-                move(m[0]);
-              }
+              var t = document.activeElement || document.body;
+              t.dispatchEvent(new KeyboardEvent('keydown', {
+                key: m[1], code: m[1], keyCode: m[0], which: m[0], bubbles: true, cancelable: true
+              }));
             };
 
             // Capture the action handlers Jellyfin registers on navigator.mediaSession
@@ -354,6 +375,7 @@ jobs:
             }
 
             function report() {
+              tagXbox();
               var m = el();
               var md = navigator.mediaSession && navigator.mediaSession.metadata;
               var o = { active: false };
@@ -452,7 +474,10 @@ jobs:
               private WebChromeClient.CustomViewCallback customCb;
               private String bridgeJs = "";
               private int inactiveTicks = 0;
-              private int keyToasts = 0;
+              private volatile boolean pageKeys = false; // native keys reach the page
+              private boolean jsMode = false;            // fallback: drive keys via __jfNav
+              private boolean probing = false;
+              private boolean jsPending = false;
 
               private static FrameLayout.LayoutParams full() {
                   return new FrameLayout.LayoutParams(
@@ -488,7 +513,11 @@ jobs:
                   s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
                   // "TV" in the user agent makes Jellyfin web switch to its TV layout
                   s.setUserAgentString(s.getUserAgentString().replace(" Mobile", "")
-                          + " AndroidTV JellyfinTVWebView");
+                          + " AndroidTV Xbox JellyfinTVWebView");
+                  s.setOffscreenPreRaster(true);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
+                  }
 
                   web.setFocusable(true);
                   web.setFocusableInTouchMode(true);
@@ -599,22 +628,26 @@ jobs:
                           break;
                       default: break;
                   }
-                  if (nav != null) {
+                  if (nav != null && customView == null) {
+                      if (!jsMode) {
+                          if (!web.hasFocus()) web.requestFocus();
+                          boolean r = super.dispatchKeyEvent(e);
+                          if (e.getAction() == KeyEvent.ACTION_DOWN && !pageKeys && !probing) {
+                              probing = true;
+                              final String dir = nav;
+                              ui.postDelayed(() -> {
+                                  probing = false;
+                                  if (pageKeys || jsMode) return;
+                                  jsMode = true;
+                                  Toast.makeText(this, "Remote: compatibility mode", Toast.LENGTH_SHORT).show();
+                                  jsNav(dir);
+                              }, 500);
+                          }
+                          return r || true;
+                      }
                       boolean enter = nav.equals("enter");
                       if (e.getAction() == KeyEvent.ACTION_DOWN && (!enter || e.getRepeatCount() == 0)) {
-                          if (keyToasts < 5) {
-                              keyToasts++;
-                              Toast.makeText(this, "Key: " + KeyEvent.keyCodeToString(e.getKeyCode()),
-                                      Toast.LENGTH_SHORT).show();
-                          }
-                          web.requestFocus();
-                          final KeyEvent copy = new KeyEvent(e);
-                          web.evaluateJavascript(
-                                  "(window.__jfNav?(window.__jfNav('" + nav + "'),1):0)",
-                                  value -> {
-                                      // Page script missing: let the WebView handle the key itself
-                                      if ("0".equals(value)) web.dispatchKeyEvent(copy);
-                                  });
+                          jsNav(nav);
                       }
                       return true;
                   }
@@ -640,6 +673,13 @@ jobs:
                   return super.dispatchKeyEvent(e);
               }
 
+              private void jsNav(String dir) {
+                  if (jsPending) return; // drop key repeats while the page is busy
+                  jsPending = true;
+                  web.evaluateJavascript("window.__jfNav&&window.__jfNav('" + dir + "')",
+                          v -> jsPending = false);
+              }
+
               /** Run a playback command inside the Jellyfin web page. */
               static void send(final String cmd, final long arg) {
                   final MainActivity a = current;
@@ -655,6 +695,13 @@ jobs:
                           final JSONObject o = new JSONObject(json);
                           ui.post(() -> applyState(o));
                       } catch (Exception ignored) { }
+                  }
+
+                  /** Called by the page the first time a native key event reaches it. */
+                  @JavascriptInterface
+                  public void keySeen() {
+                      pageKeys = true;
+                      ui.post(() -> jsMode = false);
                   }
 
                   /** Called by the page when a text field is focused and OK/Enter is pressed. */
