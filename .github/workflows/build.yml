@@ -272,16 +272,31 @@ jobs:
             if (window.__jfBridge) return;
             window.__jfBridge = true;
 
-            // Force Jellyfin web into its TV layout (d-pad / 10-foot UI)
-            try {
-              if (localStorage.getItem('layout') !== 'tv') {
-                localStorage.setItem('layout', 'tv');
-                if (document.readyState !== 'loading' && !sessionStorage.getItem('__jfLayoutReload')) {
-                  sessionStorage.setItem('__jfLayoutReload', '1');
-                  location.reload();
+            // Lay the page out at a 1920px-wide CSS viewport (like the Xbox app) instead of the
+            // TV's density-scaled width (often 960px), which made everything huge and tripped
+            // the narrow/mobile CSS breakpoints. TV layout itself comes from the UA (AndroidTV/Xbox).
+            function fixViewport() {
+              try {
+                var dpr = window.devicePixelRatio || 1;
+                var target = Math.min(1920, Math.round(screen.width * dpr));
+                if (target <= screen.width) return;
+                var scale = Math.round((screen.width / target) * 10000) / 10000;
+                var content = 'width=' + target + ', initial-scale=' + scale + ', minimum-scale=' + scale
+                  + ', maximum-scale=' + scale + ', user-scalable=no';
+                var metas = document.querySelectorAll('meta[name=viewport]');
+                if (!metas.length) {
+                  var m = document.createElement('meta');
+                  m.name = 'viewport';
+                  (document.head || document.documentElement).appendChild(m);
+                  metas = [m];
                 }
-              }
-            } catch (e) {}
+                for (var i = 0; i < metas.length; i++) {
+                  if (metas[i].getAttribute('content') !== content) metas[i].setAttribute('content', content);
+                }
+              } catch (e) {}
+            }
+            fixViewport();
+            document.addEventListener('DOMContentLoaded', fixViewport);
 
             // Xbox flag: the server-side customizations key off UA "Xbox" and the is-xbox class
             function tagXbox() {
@@ -493,6 +508,7 @@ jobs:
 
             function report() {
               tagXbox();
+              fixViewport();
               var m = el();
               var md = navigator.mediaSession && navigator.mediaSession.metadata;
               var o = { active: false };
@@ -708,6 +724,10 @@ jobs:
                       crash = cp.getString("trace", null);
                       long when = cp.getLong("time", 0);
                       safeMode = crash != null && System.currentTimeMillis() - when < 10L * 60L * 1000L;
+                      if (!safeMode) {
+                          crash = null;
+                          cp.edit().clear().apply();
+                      }
                   } catch (Throwable ignored) { }
 
                   safe(() -> Updater.clearDecline(this));
@@ -726,6 +746,7 @@ jobs:
                   dbg.setPadding(12, 6, 12, 6);
                   dbg.setFocusable(false);
                   dbg.setMaxWidth(1400);
+                  dbg.setVisibility(safeMode ? View.VISIBLE : View.GONE);
                   root.addView(dbg, new FrameLayout.LayoutParams(
                           FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                           Gravity.TOP | Gravity.END));
@@ -748,6 +769,9 @@ jobs:
                   s.setUserAgentString(s.getUserAgentString().replace(" Mobile", "")
                           + " AndroidTV Xbox JellyfinTVWebView");
                   s.setOffscreenPreRaster(true);
+                  s.setUseWideViewPort(true);
+                  s.setLoadWithOverviewMode(true);
+                  s.setSupportZoom(false);
                   if (Build.VERSION.SDK_INT >= 26) {
                       web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
                   }
@@ -854,6 +878,14 @@ jobs:
               // Remote / gamepad navigation keys and hardware media keys
               @Override
               public boolean dispatchKeyEvent(final KeyEvent e) {
+                  // MENU or INFO toggles the diagnostics box
+                  if (e.getKeyCode() == KeyEvent.KEYCODE_MENU || e.getKeyCode() == KeyEvent.KEYCODE_INFO) {
+                      if (e.getAction() == KeyEvent.ACTION_UP) {
+                          dbg.setVisibility(dbg.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                          updateDbg();
+                      }
+                      return true;
+                  }
                   String nav = null;
                   switch (e.getKeyCode()) {
                       case KeyEvent.KEYCODE_DPAD_UP: nav = "up"; break;
@@ -976,6 +1008,7 @@ jobs:
 
               private void updateDbg() {
                   if (dbg == null) return;
+                  if (dbg.getVisibility() != View.VISIBLE) return;
                   dbg.setText((crash != null ? (safeMode ? "SAFE MODE - last crash:\n" : "last crash:\n")
                           + crash.substring(0, Math.min(crash.length(), 1200)) + "\n\n" : "")
                           + "v" + BuildConfig.VERSION_NAME + "  mode=" + (jsMode ? "compat" : "native")
