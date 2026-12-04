@@ -180,6 +180,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
               <queries>
                   <package android:name="moe.shizuku.privileged.api" />
@@ -218,6 +220,19 @@ jobs:
                   <receiver
                       android:name=".UpdateReceiver"
                       android:exported="false" />
+
+                  <activity
+                      android:name=".UpdateActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleTask"
+                      android:taskAffinity="online.ghostnode.jellyfintv.update"
+                      android:theme="@android:style/Theme.DeviceDefault.Dialog.NoActionBar" />
+
+                  <service
+                      android:name=".UpdateJob"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_JOB_SERVICE" />
 
                   <provider
                       android:name="rikka.shizuku.ShizukuProvider"
@@ -366,7 +381,9 @@ jobs:
 
             // Tell Android that native key events reach the page
             var reported = false;
+            window.__jfKeys = 0;
             window.addEventListener('keydown', function (e) {
+              if (e.isTrusted) window.__jfKeys++;
               if (!reported && e.isTrusted && (e.keyCode === 13 || (e.keyCode >= 37 && e.keyCode <= 40))) {
                 reported = true;
                 try { window.AndroidBridge.keySeen(); } catch (x) {}
@@ -539,8 +556,11 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.os.SystemClock;
           import android.view.InputDevice;
+          import android.view.KeyCharacterMap;
           import android.view.KeyEvent;
+          import android.view.MotionEvent;
           import android.view.View;
           import android.view.WindowManager;
           import android.view.inputmethod.InputMethodManager;
@@ -590,6 +610,7 @@ jobs:
               private static final String PROBE =
                       "(function(){try{return JSON.stringify({bridge:!!window.__jfBridge,nav:typeof window.__jfNav,"
                       + "xbox:document.documentElement.classList.contains('is-xbox'),"
+                      + "keys:window.__jfKeys,"
                       + "focus:window.__jfDesc?window.__jfDesc(document.activeElement):'?',"
                       + "url:location.pathname+location.hash})}catch(e){return 'ERR '+e}})()";
               private final Runnable heartbeat = new Runnable() {
@@ -611,13 +632,21 @@ jobs:
                   }
               };
 
-              // Shizuku delivers its binder asynchronously; re-run the update check when it
-              // arrives and when the user grants permission.
-              private final Shizuku.OnBinderReceivedListener shizukuBinder =
-                      () -> Updater.retry(getApplicationContext());
-              private final Shizuku.OnRequestPermissionResultListener shizukuPerm = (code, result) -> {
-                  if (result == PackageManager.PERMISSION_GRANTED) Updater.retry(getApplicationContext());
+              // Shizuku delivers its binder asynchronously. Once it is here (and authorized),
+              // grant the overlay app-op so the update prompt can open from the background.
+              private final Shizuku.OnBinderReceivedListener shizukuBinder = () -> {
+                  try {
+                      if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                          Updater.grantOverlay(getApplicationContext());
+                      } else if (!Shizuku.shouldShowRequestPermissionRationale()) {
+                          Shizuku.requestPermission(1001);
+                      }
+                  } catch (Throwable ignored) { }
               };
+              private final Shizuku.OnRequestPermissionResultListener shizukuPerm = (code, result) -> {
+                  if (result == PackageManager.PERMISSION_GRANTED) Updater.grantOverlay(getApplicationContext());
+              };
+              private boolean pageTapped = false;
 
               private static FrameLayout.LayoutParams full() {
                   return new FrameLayout.LayoutParams(
@@ -629,6 +658,8 @@ jobs:
                   super.onCreate(saved);
                   current = this;
                   bridgeJs = readAsset("bridge.js");
+                  Updater.clearDecline(this);
+                  UpdateJob.schedule(this);
 
                   Toast.makeText(this, "Jellyfin TV v" + BuildConfig.VERSION_NAME, Toast.LENGTH_LONG).show();
 
@@ -682,12 +713,14 @@ jobs:
                       @Override
                       public void onPageStarted(WebView v, String url, Bitmap icon) {
                           v.evaluateJavascript(bridgeJs, null);
+                          pageTapped = false;
                       }
 
                       @Override
                       public void onPageFinished(WebView v, String url) {
                           v.evaluateJavascript(bridgeJs, null);
                           v.requestFocus();
+                          ui.postDelayed(() -> focusPage(), 500);
                       }
 
                       @Override
@@ -736,7 +769,7 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   if (web != null && customView == null) web.requestFocus();
-                  Updater.check(this);
+                  Updater.checkAsync(this);
               }
 
               private void hideCustom() {
@@ -796,7 +829,16 @@ jobs:
                   if (nav != null && customView == null) {
                       if (!jsMode) {
                           if (!web.hasFocus()) web.requestFocus();
-                          boolean r = super.dispatchKeyEvent(e);
+                          if (!pageKeys && !pageTapped) focusPage();
+                          // Re-send as a plain keyboard arrow/Enter key (what the Xbox app emulates)
+                          int code = e.getKeyCode();
+                          if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_BUTTON_A) {
+                              code = KeyEvent.KEYCODE_ENTER;
+                          }
+                          KeyEvent k = new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), code,
+                                  e.getRepeatCount(), e.getMetaState(), KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                                  InputDevice.SOURCE_KEYBOARD);
+                          boolean r = web.dispatchKeyEvent(k);
                           if (e.getAction() == KeyEvent.ACTION_DOWN && !pageKeys && !probing) {
                               probing = true;
                               final String dir = nav;
@@ -836,6 +878,30 @@ jobs:
                       return true;
                   }
                   return super.dispatchKeyEvent(e);
+              }
+
+              /**
+               * Chromium only delivers keys to the page once its content has input focus; on TV
+               * nothing ever taps the WebView, so tap an empty spot in the top-left corner once.
+               */
+              private void focusPage() {
+                  if (customView != null || pageTapped) return;
+                  pageTapped = true;
+                  web.requestFocus();
+                  web.evaluateJavascript("(function(){var e=document.elementFromPoint(1,1);"
+                          + "return (!e||!e.closest('button,a,input,select,textarea,[tabindex],[role=button]'))?'1':'0'})()",
+                          v -> {
+                              if (!"\"1\"".equals(v)) return;
+                              long t = SystemClock.uptimeMillis();
+                              MotionEvent d = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 1, 1, 0);
+                              MotionEvent u = MotionEvent.obtain(t, t + 10, MotionEvent.ACTION_UP, 1, 1, 0);
+                              d.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                              u.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                              web.dispatchTouchEvent(d);
+                              web.dispatchTouchEvent(u);
+                              d.recycle();
+                              u.recycle();
+                          });
               }
 
               private void jsNav(String dir) {
@@ -950,12 +1016,11 @@ jobs:
           import android.app.PendingIntent;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageInstaller;
           import android.content.pm.PackageManager;
           import android.os.Build;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.widget.Toast;
+          import android.provider.Settings;
 
           import org.json.JSONArray;
           import org.json.JSONObject;
@@ -974,39 +1039,94 @@ jobs:
           import rikka.shizuku.Shizuku;
 
           /**
-           * Checks the latest GitHub Release of this repo. The workflow tags each successful
-           * build v1.0.N where N is the versionCode; if N is newer than this app, the APK is
-           * downloaded and installed silently through Shizuku (pm install as the shell user).
-           * If Shizuku is not running, falls back to the regular system installer prompt.
+           * Checks the latest GitHub Release (tag v1.0.N, N = versionCode). When a newer build
+           * exists it shows UpdateActivity, which asks Update / Not now. "Not now" skips that
+           * version until the app is next launched. Installs go through Shizuku (pm install),
+           * falling back to the system installer only on devices without Shizuku.
            */
           final class Updater {
 
               private static final String REPO = "GG-GhostGaming/jellyfin-androidtv";
-              private static final long MIN_INTERVAL_MS = 30L * 60L * 1000L;
+              private static final String PREFS = "updater";
+              private static final long RESUME_INTERVAL_MS = 5L * 60L * 1000L;
               private static final AtomicBoolean busy = new AtomicBoolean(false);
-              private static volatile long last = 0;
+              private static volatile long lastResume = 0;
 
               private Updater() { }
 
-              static void check(Context ctx) {
-                  final Context app = ctx.getApplicationContext();
+              /** Called when the app comes to the foreground (throttled). */
+              static void checkAsync(Context ctx) {
                   long now = System.currentTimeMillis();
-                  if (now - last < MIN_INTERVAL_MS) return;
-                  if (!busy.compareAndSet(false, true)) return;
-                  last = now;
-                  new Thread(() -> {
-                      try {
-                          run(app);
-                      } catch (Exception ignored) {
-                      } finally {
-                          busy.set(false);
-                      }
-                  }).start();
+                  if (now - lastResume < RESUME_INTERVAL_MS) return;
+                  lastResume = now;
+                  final Context app = ctx.getApplicationContext();
+                  new Thread(() -> checkNow(app)).start();
               }
 
-              private static void toast(final Context c, final String s) {
-                  new Handler(Looper.getMainLooper()).post(
-                          () -> Toast.makeText(c, s, Toast.LENGTH_LONG).show());
+              /** Blocking check, used by the background job and by checkAsync. */
+              static void checkNow(Context ctx) {
+                  if (!busy.compareAndSet(false, true)) return;
+                  try {
+                      HttpURLConnection c = open("https://api.github.com/repos/" + REPO + "/releases/latest");
+                      if (c.getResponseCode() != 200) {
+                          c.disconnect();
+                          return;
+                      }
+                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                      try (InputStream in = c.getInputStream()) {
+                          byte[] buf = new byte[4096];
+                          int n;
+                          while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                      } finally {
+                          c.disconnect();
+                      }
+                      JSONObject rel = new JSONObject(bo.toString("UTF-8"));
+                      String tag = rel.optString("tag_name");
+                      int dot = tag.lastIndexOf('.');
+                      if (dot < 0) return;
+                      int remote = Integer.parseInt(tag.substring(dot + 1).trim());
+                      if (remote <= BuildConfig.VERSION_CODE) return;
+                      if (declined(ctx) >= remote) return;
+
+                      String url = null;
+                      JSONArray assets = rel.optJSONArray("assets");
+                      if (assets != null) {
+                          for (int i = 0; i < assets.length(); i++) {
+                              JSONObject a = assets.getJSONObject(i);
+                              if (a.optString("name").endsWith(".apk")) {
+                                  url = a.optString("browser_download_url");
+                                  break;
+                              }
+                          }
+                      }
+                      if (url == null || url.isEmpty()) return;
+
+                      Intent i = new Intent(ctx, UpdateActivity.class)
+                              .putExtra("version", remote)
+                              .putExtra("url", url)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      ctx.startActivity(i);
+                  } catch (Exception ignored) {
+                  } finally {
+                      busy.set(false);
+                  }
+              }
+
+              private static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              static int declined(Context c) {
+                  return prefs(c).getInt("declined", 0);
+              }
+
+              static void decline(Context c, int version) {
+                  prefs(c).edit().putInt("declined", version).apply();
+              }
+
+              /** Called on app launch: a fresh launch asks again about skipped versions. */
+              static void clearDecline(Context c) {
+                  prefs(c).edit().remove("declined").apply();
               }
 
               private static HttpURLConnection open(String url) throws Exception {
@@ -1018,74 +1138,13 @@ jobs:
                   return c;
               }
 
-              private static void run(Context ctx) throws Exception {
-                  HttpURLConnection c = open("https://api.github.com/repos/" + REPO + "/releases/latest");
-                  if (c.getResponseCode() != 200) {
-                      c.disconnect();
-                      return;
+              static boolean shizukuInstalled(Context ctx) {
+                  try {
+                      ctx.getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+                      return true;
+                  } catch (Exception e) {
+                      return binderAlive();
                   }
-                  ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                  try (InputStream in = c.getInputStream()) {
-                      byte[] buf = new byte[4096];
-                      int n;
-                      while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-                  } finally {
-                      c.disconnect();
-                  }
-                  JSONObject rel = new JSONObject(bo.toString("UTF-8"));
-                  String tag = rel.optString("tag_name");
-                  int dot = tag.lastIndexOf('.');
-                  if (dot < 0) return;
-                  int remote = Integer.parseInt(tag.substring(dot + 1).trim());
-                  if (remote <= BuildConfig.VERSION_CODE) return;
-
-                  String url = null;
-                  JSONArray assets = rel.optJSONArray("assets");
-                  if (assets != null) {
-                      for (int i = 0; i < assets.length(); i++) {
-                          JSONObject a = assets.getJSONObject(i);
-                          if (a.optString("name").endsWith(".apk")) {
-                              url = a.optString("browser_download_url");
-                              break;
-                          }
-                      }
-                  }
-                  if (url == null || url.isEmpty()) return;
-
-                  if (!shizukuInstalled(ctx)) {
-                      // No Shizuku on this device: only option is the system installer prompt
-                      installSession(ctx, url);
-                      return;
-                  }
-
-                  // Shizuku is installed: never fall back to the system installer prompt.
-                  for (int i = 0; i < 50 && !binderAlive(); i++) Thread.sleep(100);
-                  if (!binderAlive()) {
-                      toast(ctx, "Update v1.0." + remote + " available - start Shizuku to install it");
-                      last = 0; // retry when the binder arrives
-                      return;
-                  }
-                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                      last = 0; // retry when permission is granted
-                      if (Shizuku.shouldShowRequestPermissionRationale()) {
-                          toast(ctx, "Jellyfin TV was denied in Shizuku - allow it in the Shizuku app to enable updates");
-                      } else {
-                          toast(ctx, "Allow Jellyfin TV in the Shizuku prompt to enable updates");
-                          new Handler(Looper.getMainLooper()).post(() -> {
-                              try { Shizuku.requestPermission(1001); } catch (Throwable ignored) { }
-                          });
-                      }
-                      return;
-                  }
-
-                  toast(ctx, "Updating Jellyfin TV to v1.0." + remote + "...");
-                  String err = installShizuku(ctx, url);
-                  if (err != null) toast(ctx, "Update failed: " + err);
-              }
-
-              static void retry(Context ctx) {
-                  last = 0;
-                  check(ctx);
               }
 
               private static boolean binderAlive() {
@@ -1096,17 +1155,59 @@ jobs:
                   }
               }
 
-              private static boolean shizukuInstalled(Context ctx) {
+              /** Waits up to 5 s for the Shizuku binder, then checks permission. Call off the main thread. */
+              static boolean shizukuReady() {
                   try {
-                      ctx.getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
-                      return true;
-                  } catch (Exception e) {
-                      return binderAlive();
+                      for (int i = 0; i < 50 && !binderAlive(); i++) Thread.sleep(100);
+                      return binderAlive() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+                  } catch (Throwable t) {
+                      return false;
                   }
               }
 
-              /** Downloads the APK, then pipes it into `pm install` running as the Shizuku shell user. */
-              private static String installShizuku(Context ctx, String url) {
+              /** Runs a shell command as the Shizuku (adb shell) user; optional file is piped to stdin. */
+              static String shell(String cmd, File stdin) throws Exception {
+                  Method m = Shizuku.class.getDeclaredMethod(
+                          "newProcess", String[].class, String[].class, String.class);
+                  m.setAccessible(true);
+                  Process p = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                  try (OutputStream o = p.getOutputStream()) {
+                      if (stdin != null) {
+                          try (InputStream in = new FileInputStream(stdin)) {
+                              byte[] buf = new byte[65536];
+                              int n;
+                              while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                          }
+                      }
+                      o.flush();
+                  }
+                  ByteArrayOutputStream res = new ByteArrayOutputStream();
+                  try (InputStream in = p.getInputStream()) {
+                      byte[] buf = new byte[1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) res.write(buf, 0, n);
+                  }
+                  p.waitFor();
+                  return res.toString("UTF-8").trim();
+              }
+
+              /** Lets UpdateActivity open from the background (needs the overlay app-op). */
+              static void grantOverlay(final Context ctx) {
+                  if (Settings.canDrawOverlays(ctx)) return;
+                  new Thread(() -> {
+                      try {
+                          if (shizukuReady()) {
+                              shell("appops set " + ctx.getPackageName() + " SYSTEM_ALERT_WINDOW allow", null);
+                          }
+                      } catch (Throwable ignored) { }
+                  }).start();
+              }
+
+              /**
+               * Downloads and installs the APK. Returns null on success, otherwise an error message.
+               * With Shizuku the app process is killed by pm when the install completes.
+               */
+              static String install(Context ctx, String url, boolean relaunch) {
                   try {
                       File f = new File(ctx.getCacheDir(), "update.apk");
                       HttpURLConnection c = open(url);
@@ -1118,38 +1219,26 @@ jobs:
                           c.disconnect();
                       }
 
-                      // pm replaces (and kills) this app; am start relaunches it afterwards.
-                      String cmd = "pm install -r -S " + f.length() + " 2>&1"
-                              + " && am start -n " + ctx.getPackageName() + "/.MainActivity >/dev/null 2>&1";
-                      Method m = Shizuku.class.getDeclaredMethod(
-                              "newProcess", String[].class, String[].class, String.class);
-                      m.setAccessible(true);
-                      Process p = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
-
-                      try (OutputStream o = p.getOutputStream(); InputStream in = new FileInputStream(f)) {
-                          byte[] buf = new byte[65536];
-                          int n;
-                          while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
-                          o.flush();
+                      if (shizukuInstalled(ctx)) {
+                          if (!shizukuReady()) return "Shizuku is not running or Jellyfin TV is not authorized in Shizuku";
+                          String cmd = "pm install -r -S " + f.length() + " 2>&1";
+                          if (relaunch) {
+                              cmd += " && am start -n " + ctx.getPackageName() + "/.MainActivity >/dev/null 2>&1";
+                          }
+                          String out = shell(cmd, f);
+                          if (out.contains("Success")) return null;
+                          return out.isEmpty() ? "pm install failed" : out;
                       }
 
-                      ByteArrayOutputStream res = new ByteArrayOutputStream();
-                      try (InputStream in = p.getInputStream()) {
-                          byte[] buf = new byte[1024];
-                          int n;
-                          while ((n = in.read(buf)) > 0) res.write(buf, 0, n);
-                      }
-                      p.waitFor();
-                      String out = res.toString("UTF-8").trim();
-                      if (out.contains("Success")) return null;
-                      return out.isEmpty() ? "pm exited " + p.exitValue() : out;
+                      installSession(ctx, f);
+                      return null;
                   } catch (Throwable t) {
                       Throwable r = t.getCause() != null ? t.getCause() : t;
                       return r.getClass().getSimpleName() + ": " + r.getMessage();
                   }
               }
 
-              private static void installSession(Context ctx, String url) throws Exception {
+              private static void installSession(Context ctx, File f) throws Exception {
                   PackageInstaller pi = ctx.getPackageManager().getPackageInstaller();
                   PackageInstaller.SessionParams p =
                           new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -1159,16 +1248,12 @@ jobs:
                   }
                   int id = pi.createSession(p);
                   try (PackageInstaller.Session s = pi.openSession(id)) {
-                      HttpURLConnection c = open(url);
-                      long len = c.getContentLengthLong();
-                      try (InputStream in = c.getInputStream();
-                           OutputStream out = s.openWrite("update.apk", 0, len > 0 ? len : -1)) {
+                      try (InputStream in = new FileInputStream(f);
+                           OutputStream out = s.openWrite("update.apk", 0, f.length())) {
                           byte[] buf = new byte[65536];
                           int n;
                           while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                           s.fsync(out);
-                      } finally {
-                          c.disconnect();
                       }
                       Intent i = new Intent(ctx, UpdateReceiver.class)
                               .setAction("online.ghostnode.jellyfintv.INSTALL_RESULT");
@@ -1182,6 +1267,174 @@ jobs:
                       } catch (Exception ignored) { }
                       throw e;
                   }
+              }
+          }
+          EOF
+
+          cat > $J/UpdateActivity.java <<'EOF'
+          package online.ghostnode.jellyfintv;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          /** "Update available" prompt with native buttons, so the remote works normally. */
+          public class UpdateActivity extends Activity {
+
+              private int version;
+              private String url;
+              private TextView msg;
+              private Button yes, no;
+              private boolean installing = false;
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  setFinishOnTouchOutside(false);
+                  read(getIntent());
+
+                  int pad = dp(24);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+                  root.setMinimumWidth(dp(460));
+
+                  TextView title = new TextView(this);
+                  title.setText("Jellyfin TV update");
+                  title.setTextSize(22);
+                  root.addView(title);
+
+                  msg = new TextView(this);
+                  msg.setTextSize(16);
+                  msg.setPadding(0, dp(12), 0, dp(16));
+                  root.addView(msg);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.END);
+                  no = new Button(this);
+                  yes = new Button(this);
+                  row.addView(no);
+                  row.addView(yes);
+                  root.addView(row);
+
+                  setContentView(root);
+
+                  yes.setOnClickListener(v -> install());
+                  no.setOnClickListener(v -> skip());
+                  render();
+              }
+
+              @Override
+              protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  if (installing) return;
+                  read(i);
+                  render();
+              }
+
+              private void read(Intent i) {
+                  version = i.getIntExtra("version", 0);
+                  url = i.getStringExtra("url");
+              }
+
+              private void render() {
+                  msg.setText("Version 1.0." + version + " is available (installed: " + BuildConfig.VERSION_NAME
+                          + ").\nInstall it now?");
+                  yes.setText("Update");
+                  no.setText("Not now");
+                  yes.setEnabled(true);
+                  no.setEnabled(true);
+                  yes.requestFocus();
+              }
+
+              private void skip() {
+                  if (installing) return;
+                  Updater.decline(this, version);
+                  finish();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  skip();
+              }
+
+              private void install() {
+                  if (installing || url == null) return;
+                  installing = true;
+                  yes.setEnabled(false);
+                  no.setEnabled(false);
+                  msg.setText("Downloading and installing 1.0." + version + "...");
+                  final boolean relaunch = MainActivity.current != null;
+                  final Context app = getApplicationContext();
+                  final String u = url;
+                  new Thread(() -> {
+                      final String err = Updater.install(app, u, relaunch);
+                      runOnUiThread(() -> {
+                          installing = false;
+                          if (err == null) {
+                              msg.setText("Installing...");
+                              finish();
+                              return;
+                          }
+                          msg.setText("Update failed:\n" + err);
+                          yes.setText("Retry");
+                          no.setText("Close");
+                          yes.setEnabled(true);
+                          no.setEnabled(true);
+                          yes.requestFocus();
+                      });
+                  }).start();
+              }
+          }
+          EOF
+
+          cat > $J/UpdateJob.java <<'EOF'
+          package online.ghostnode.jellyfintv;
+
+          import android.app.job.JobInfo;
+          import android.app.job.JobParameters;
+          import android.app.job.JobScheduler;
+          import android.app.job.JobService;
+          import android.content.ComponentName;
+          import android.content.Context;
+
+          /** Checks for updates every 15 minutes, whether or not the app is open. Survives reboots. */
+          public class UpdateJob extends JobService {
+
+              private static final int JOB_ID = 1;
+
+              static void schedule(Context c) {
+                  JobScheduler js = c.getSystemService(JobScheduler.class);
+                  if (js == null || js.getPendingJob(JOB_ID) != null) return;
+                  js.schedule(new JobInfo.Builder(JOB_ID, new ComponentName(c, UpdateJob.class))
+                          .setPeriodic(15L * 60L * 1000L)
+                          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                          .setPersisted(true)
+                          .build());
+              }
+
+              @Override
+              public boolean onStartJob(final JobParameters params) {
+                  new Thread(() -> {
+                      Updater.checkNow(getApplicationContext());
+                      jobFinished(params, false);
+                  }).start();
+                  return true;
+              }
+
+              @Override
+              public boolean onStopJob(JobParameters params) {
+                  return false;
               }
           }
           EOF
